@@ -92,3 +92,14 @@ If you want more detailed news, let me know so I can fetch additional content.
 ```
 
 
+
+## Floo
+
+Floo is a remote MCP server (Streamable HTTP) for building and running production web apps with your agent: hosting, Postgres, auth, scheduled jobs and storage, managed through MCP. Set `FLOO_KEY` to your Floo API key (the `${FLOO_KEY}` reference in `examples/floo-mcp.json` is expanded from the environment), then run:
+
+```bash
+export FLOO_KEY="your-floo-api-key"
+dolphin-mcp-cli --mcp-config examples/floo-mcp.json --model gpt-4o "List my Floo apps"
+```
+
+Remote servers without a `transport` field still use SSE, as before; set `"transport": "streamable-http"` for Streamable HTTP servers like Floo. See the [Floo MCP docs](https://getfloo.com/docs/guides/mcp).

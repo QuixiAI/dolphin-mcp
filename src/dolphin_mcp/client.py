@@ -2,6 +2,7 @@
 Core client functionality for Dolphin MCP.
 """
 import traceback
+import inspect
 import os
 import sys
 import json
@@ -10,6 +11,12 @@ import logging
 from typing import Any, Dict, List, Optional, Union, AsyncGenerator
 
 from mcp.client.sse import sse_client
+try:
+    from mcp.client.streamable_http import streamable_http_client
+except ImportError:  # Older mcp SDK releases use this name.
+    from mcp.client.streamable_http import (
+        streamablehttp_client as streamable_http_client,
+    )
 from mcp import ClientSession
 
 from .utils import load_config_from_file # Renamed import
@@ -22,30 +29,72 @@ from .providers.lmstudio import generate_with_lmstudio
 logger = logging.getLogger("dolphin_mcp")
 
 
+def _expand_headers(headers: Optional[Dict[str, str]]) -> Optional[Dict[str, str]]:
+    """Expand ``${ENV_VAR}`` references in configured header values.
+
+    This lets example configs reference a secret (for example
+    ``"Authorization": "Bearer ${FLOO_KEY}"``) without committing it.
+    Unset variables are left as-is by ``os.path.expandvars`` and logged.
+    """
+    if not headers:
+        return None
+    expanded = {}
+    for name, value in headers.items():
+        value = os.path.expandvars(str(value))
+        if "${" in value:
+            logger.warning(
+                f"Header {name} still contains an unexpanded environment "
+                "variable reference; is the variable set?"
+            )
+        expanded[name] = value
+    return expanded
+
+
 class SSEMCPClient:
     """Implementation for a SSE-based MCP server."""
 
-    def __init__(self, server_name: str, url: str):
+    transport_name = "SSE"
+
+    def __init__(
+        self,
+        server_name: str,
+        url: str,
+        headers: Optional[Dict[str, str]] = None,
+    ):
         self.server_name = server_name
         self.url = url
+        self.headers = headers
         self.tools = []
         self._streams_context = None
         self._session_context = None
+        self._http_client = None
         self.session = None
+
+    def _open_streams(self):
+        return sse_client(url=self.url, headers=self.headers)
 
     async def start(self):
         try:
-            self._streams_context = sse_client(url=self.url)
+            self._streams_context = self._open_streams()
             streams = await self._streams_context.__aenter__()
 
-            self._session_context = ClientSession(*streams)
+            # Streamable HTTP yields a third get_session_id callback;
+            # ClientSession only takes the read/write streams.
+            self._session_context = ClientSession(streams[0], streams[1])
             self.session = await self._session_context.__aenter__()
 
             # Initialize
             await self.session.initialize()
             return True
         except Exception as e:
-            logger.error(f"Server {self.server_name}: SSE connection error: {str(e)}")
+            logger.error(
+                f"Server {self.server_name}: {self.transport_name} "
+                f"connection error: {str(e)}"
+            )
+            try:
+                await self.stop()
+            except Exception:
+                pass
             return False
 
     async def list_tools(self):
@@ -84,6 +133,40 @@ class SSEMCPClient:
             await self._session_context.__aexit__(None, None, None)
         if self._streams_context:
             await self._streams_context.__aexit__(None, None, None)
+        if self._http_client is not None:
+            # A caller-provided HTTP client is not closed by the SDK.
+            await self._http_client.aclose()
+            self._http_client = None
+
+
+class StreamableHTTPMCPClient(SSEMCPClient):
+    """Implementation for a Streamable HTTP MCP server.
+
+    Select it in an MCP config with ``"transport": "streamable-http"``
+    alongside ``url`` and optional ``headers``, for example the Floo
+    remote server in ``examples/floo-mcp.json``.
+    """
+
+    transport_name = "Streamable HTTP"
+
+    def _open_streams(self):
+        # Current mcp SDK releases take headers via a pre-configured
+        # HTTP client; older releases accepted a headers argument.
+        if "headers" in inspect.signature(streamable_http_client).parameters:
+            return streamable_http_client(url=self.url, headers=self.headers)
+        try:
+            from mcp.shared._httpx_utils import create_mcp_http_client
+
+            self._http_client = create_mcp_http_client(headers=self.headers)
+        except ImportError:
+            import httpx
+
+            self._http_client = httpx.AsyncClient(
+                headers=self.headers,
+                timeout=httpx.Timeout(30.0, read=300.0),
+                follow_redirects=True,
+            )
+        return streamable_http_client(url=self.url, http_client=self._http_client)
 
 
 class MCPClient:
@@ -587,8 +670,26 @@ class MCPAgent:
         self.servers = {}
         self.all_functions = []
         for server_name, conf in servers_cfg.items():
-            if "url" in conf:  # SSE server
-                client = SSEMCPClient(server_name, conf["url"])
+            if "url" in conf:  # Remote server (SSE by default, as before)
+                transport = str(
+                    conf.get("transport") or conf.get("type") or "sse"
+                ).lower()
+                headers = _expand_headers(conf.get("headers"))
+                if transport in ("streamable-http", "streamable_http", "http"):
+                    client = StreamableHTTPMCPClient(
+                        server_name, conf["url"], headers=headers
+                    )
+                elif transport == "sse":
+                    client = SSEMCPClient(
+                        server_name, conf["url"], headers=headers
+                    )
+                else:
+                    if not quiet_mode:
+                        print(
+                            f"[WARN] Unknown transport {transport!r} for "
+                            f"server {server_name}; skipping"
+                        )
+                    continue
             else:  # Local process-based server
                 client = MCPClient(
                     server_name=server_name,
